@@ -1,0 +1,116 @@
+#include "publisher.h"
+#include <atomic>
+#include <cassert>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <thread>
+using namespace minitts::server::avatar;
+using engine::io::json::parse;
+using J = engine::io::json::Value;
+std::string finish(Controller &controller, const std::string &sid) {
+    for (int i = 0; i < 1000; ++i) {
+        auto result = controller.command(
+            parse("{\"op\":\"status\",\"session_id\":\"" + sid + "\",\"detailed\":true}"));
+        if (parse(result).require("idle").as_bool())
+            return result;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    throw std::runtime_error("Timed out waiting for native playback");
+}
+int main(int argc, char **argv) {
+    auto root = std::filesystem::temp_directory_path() / "avatar-cpp-tests";
+    std::filesystem::create_directories(root);
+    if (argc == 3 && std::string(argv[1]) == "--integration") {
+        auto config = engine::io::json::parse_file(argv[2]);
+        root = std::filesystem::path(config.require("wav").as_string()).parent_path();
+        std::atomic<bool> fail{false}, bad_order{false}, delayed{false};
+        Controller controller(root, [&](const auto &, const auto &, const auto &,
+                                        const auto &emit) {
+            if (delayed)
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            if (fail)
+                throw std::runtime_error("Synthetic inference failure");
+            for (int chunk = 0; chunk < 4; ++chunk) {
+                std::vector<std::byte> pixels(512 * 512 * 3 * 24, std::byte(40 + chunk * 40));
+                std::unordered_map<std::string, std::string> meta{
+                    {"format", "rgb24"}, {"width", "512"},
+                    {"height", "512"},   {"frames", "24"},
+                    {"fps", "25"},       {"chunk_index", std::to_string(bad_order ? 1 : chunk)}};
+                emit(Artifact{pixels, meta});
+            }
+        });
+        auto fields = config.as_object();
+        auto sid = config.require("session_id").as_string();
+        fields["op"] = J::make_string("start");
+        J previous;
+        for (int generation = 1; generation <= 6; ++generation) {
+            fields["generation"] = J::make_number(generation);
+            if (generation == 3)
+                fields["initial_buffer_ms"] = J::make_number(250);
+            delayed = generation == 4;
+            if (generation == 5)
+                fail = true;
+            if (generation == 6) {
+                fail = false;
+                bad_order = true;
+            }
+            controller.command(J::make_object(fields));
+            if (generation == 2 || generation == 4) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(generation == 2 ? 250 : 30));
+                controller.command(parse("{\"op\":\"cancel\",\"session_id\":\"" + sid + "\"}"));
+            }
+            auto result = finish(controller, sid);
+            auto value = parse(result);
+            auto status = value.require("status").as_string();
+            if (generation == 1 || generation == 3) {
+                assert(status == "completed");
+                assert(value.require("delivered_frames").as_i64() == 75);
+                if (generation == 3)
+                    assert(engine::io::json::stringify(value.require("transport")) ==
+                           engine::io::json::stringify(previous));
+                else
+                    previous = value.require("transport");
+            }
+            if (generation == 2 || generation == 4)
+                assert(status == "cancelled");
+            if (generation == 4)
+                assert(value.require("delivered_frames").as_i64() == 0);
+            if (generation >= 5)
+                assert(status == "failed");
+            assert(value.require("queue_high_water_frames").as_i64() <= 25);
+            std::cout << result << "\n";
+            if (generation == 5)
+                controller.command(parse("{\"op\":\"release\",\"session_id\":\"" + sid + "\"}"));
+        }
+        controller.command(parse("{\"op\":\"release\",\"session_id\":\"" + sid + "\"}"));
+        return 0;
+    }
+    Controller controller(root, [](const auto &, const auto &, const auto &, const auto &) {
+        throw std::runtime_error("unexpected inference");
+    });
+    assert(controller.command(parse("{\"op\":\"capabilities\"}")).find("direct_livekit") !=
+           std::string::npos);
+    assert(controller
+               .command(parse("{\"op\":\"release\",\"session_id\":\"0123456789abcdef01234567\"}"))
+               .find("closed") != std::string::npos);
+    bool rejected = false;
+    try {
+        controller.command(parse("{\"op\":\"status\",\"session_id\":\"bad\"}"));
+    } catch (const std::exception &) {
+        rejected = true;
+    }
+    assert(rejected);
+    rejected = false;
+    try {
+        controller.command(parse(
+            "{\"op\":\"start\",\"session_id\":\"0123456789abcdef01234567\",\"livekit_url\":\"ws://"
+            "external:7880\",\"token\":\"secret\",\"model\":\"flashhead\",\"portrait\":\"/etc/"
+            "passwd\",\"wav\":\"/etc/passwd\"}"));
+    } catch (const std::exception &) {
+        rejected = true;
+    }
+    assert(rejected);
+    std::cout
+        << "PASS: private native controller capabilities, validation and idempotent release\n";
+}

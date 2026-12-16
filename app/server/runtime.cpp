@@ -1,4 +1,8 @@
 #include "runtime.h"
+#if defined(AUDIOCPP_HAS_LIVEKIT)
+#include "livekit/publisher.h"
+#endif
+#include <cstdlib>
 
 #include "live_speech_input.h"
 #include "model_memory.h"
@@ -18,6 +22,7 @@
 #include "../streaming/streaming.h"
 
 #include "engine/framework/core/host_memory.h"
+#include "engine/framework/audio/wav_reader.h"
 #include "engine/framework/core/load_progress.h"
 #include "engine/framework/debug/trace.h"
 #include "engine/framework/io/json.h"
@@ -165,12 +170,43 @@ ServerState::ServerState(
     }
     register_static_server_frontends(frontends_);
     load_models();
+#if defined(AUDIOCPP_HAS_LIVEKIT)
+    const char* livekit_enabled = std::getenv("AUDIOCPP_LIVEKIT_ENABLED");
+    if (livekit_enabled && std::string(livekit_enabled) == "1") {
+        const char* secret = std::getenv("AUDIOCPP_LIVEKIT_CONTROL_TOKEN");
+        const char* root = std::getenv("AVATAR_MEDIA_DIR");
+        if (config_.host != "127.0.0.1" || !secret || std::string(secret).size() < 32 || !root)
+            throw std::runtime_error("LiveKit control requires loopback host, private media root and control token");
+        std::filesystem::create_directories(root);
+        livekit_publisher_ = std::make_unique<avatar::Controller>(root,
+            [this](const std::string& id, const std::filesystem::path& wav,
+                   const std::filesystem::path& portrait, const avatar::Emit& emit) {
+                // No serialized artifacts: forward the model's raw RGB bytes.
+                auto body = engine::io::json::parse("{\"model\":" + json_quote(id) + "}");
+                auto& model = require_model(body);
+                const ScopedOmpNumThreads omp_threads(config_.threads);
+                {
+                    std::shared_lock<std::shared_mutex> metadata_lock(model.metadata_mutex);
+                    if (model.config.family != "soulx_flashhead")
+                        throw std::runtime_error("Direct LiveKit requires a FlashHead model");
+                }
+                engine::runtime::TaskRequest task;
+                const auto audio = engine::audio::read_wav_f32(wav);
+                task.audio_input = engine::runtime::AudioBuffer{audio.sample_rate, audio.channels, audio.samples};
+                task.options["reference_image_file"] = portrait.string();
+                publish_livekit_task(model, task, emit);
+            });
+    }
+#endif
     if (config_.idle_unload_ms > 0) {
         idle_unload_thread_ = std::thread(&ServerState::idle_unload_loop, this);
     }
 }
 
 ServerState::~ServerState() {
+#if defined(AUDIOCPP_HAS_LIVEKIT)
+    livekit_publisher_.reset(); // Join publication/inference before destroying models.
+#endif
     idle_unload_shutdown_.store(true, std::memory_order_relaxed);
     if (idle_unload_thread_.joinable()) {
         idle_unload_thread_.join();
@@ -211,6 +247,11 @@ std::unique_ptr<ServerFrontendListener> ServerState::make_frontend_listener(std:
 }
 
 HttpResponse ServerState::handle_request(const HttpRequest & request, bool use_frontends) {
+#if defined(AUDIOCPP_HAS_LIVEKIT)
+    // Control credentials and room tokens must never enter request-body tracing.
+    if (request.path == "/v1/avatar/livekit/control")
+        return handle_livekit_control(request);
+#endif
     const ScopedOmpNumThreads omp_threads(config_.threads);
     auto response = RequestDispatcher::handle(*this, request, use_frontends,
         [this](const HttpRequest & extra) -> std::optional<HttpResponse> {
@@ -836,6 +877,30 @@ struct ServerState::TimedTaskResult {
     double wall_ms = 0.0;
     std::optional<double> ttft_ms;
 };
+
+#if defined(AUDIOCPP_HAS_LIVEKIT)
+void ServerState::publish_livekit_task(LoadedModel& model, const engine::runtime::TaskRequest& task,
+                                     const avatar::Emit& emit) {
+    run_streaming_model(model, task, [&](const engine::runtime::StreamEvent& event) {
+        for (const auto& artifact : event.output_artifacts)
+            emit(avatar::Artifact{artifact.payload, artifact.meta});
+    }, 5000, true);
+}
+HttpResponse ServerState::handle_livekit_control(const HttpRequest& request) {
+    if (!livekit_publisher_) return error_response(404, "Direct LiveKit is disabled", "not_found");
+    const auto header = request.headers.find("authorization");
+    const char* secret = std::getenv("AUDIOCPP_LIVEKIT_CONTROL_TOKEN");
+    const std::string expected = std::string("Bearer ") + (secret ? secret : "");
+    if (header == request.headers.end() || header->second != expected)
+        return error_response(401, "Invalid private control credential", "unauthorized");
+    if (request.method != "POST" || request.body.size() > 32768)
+        return error_response(400, "Invalid control request", "invalid_request_error");
+    try { return json_response(livekit_publisher_->command(engine::io::json::parse(request.body))); }
+    catch (const std::exception&) {
+        return error_response(409, "Native session rejected command; verify idle session, valid private assets and configuration", "invalid_request_error");
+    }
+}
+#endif
 
 engine::runtime::RunMode ServerState::model_run_mode(const LoadedModel & model) const {
     std::shared_lock<std::shared_mutex> metadata_lock(model.metadata_mutex);
