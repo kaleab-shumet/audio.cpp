@@ -1,6 +1,7 @@
 #include "publisher.h"
 #include "engine/framework/audio/wav_reader.h"
 #include "engine/framework/io/sha256.h"
+#include "pcm_input.h"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -42,7 +43,7 @@ struct Config {
     std::string sid, url, token, model;
     std::filesystem::path portrait, wav;
     int generation = 1, buffer_ms = 0, source = 0;
-    bool tags = false, early = true;
+    bool tags = false, early = true, streaming = false;
 };
 std::filesystem::path asset(const J &body, const char *key, const std::filesystem::path &root,
                             size_t limit) {
@@ -61,7 +62,17 @@ Config parse(const J &body, const std::filesystem::path &root) {
     c.token = engine::io::json::require_string(body, "token");
     c.model = engine::io::json::require_string(body, "model");
     c.portrait = asset(body, "portrait", root, 8 * 1024 * 1024);
-    c.wav = asset(body, "wav", root, 2 * 1024 * 1024);
+    auto mode = engine::io::json::optional_string(body, "input_mode", "wav");
+    require(mode == "wav" || mode == "pcm", "Invalid input mode");
+    c.streaming = mode == "pcm";
+    if (c.streaming) {
+        require(engine::io::json::require_i32(body, "sample_rate") == 16000 &&
+                    engine::io::json::require_i32(body, "channels") == 1 &&
+                    engine::io::json::require_string(body, "sample_format") == "s16le",
+                "Expected mono 16k PCM16 little endian");
+        require(body.find("wav") == nullptr, "PCM mode must not receive a WAV path");
+    } else
+        c.wav = asset(body, "wav", root, 2 * 1024 * 1024);
     c.generation = engine::io::json::optional_i32(body, "generation", 1);
     c.buffer_ms = engine::io::json::optional_i32(body, "initial_buffer_ms", 0);
     c.tags = engine::io::json::optional_bool(body, "diagnostic_video_tags", false);
@@ -171,6 +182,8 @@ struct Rtc {
 struct Controller::Impl {
     std::filesystem::path root;
     Generate generate;
+    GenerateStreaming streaming;
+    std::shared_ptr<PcmInput> input;
     std::mutex commands, mutex;
     std::condition_variable changed;
     std::thread job, reaper;
@@ -185,10 +198,14 @@ struct Controller::Impl {
     double first_ms = -1, stalls = 0, producer_seconds = 0, playback_seconds = 0, audio_peak = 0,
            empty_seconds = 0;
     size_t generated = 0, delivered = 0, high = 0, empty_count = 0;
+    int64_t first_output_samples = -1;
+    bool first_before_eos = false;
     J::Object events, spans, fingerprints;
-    J::Array frames;
-    Impl(std::filesystem::path path, Generate fn)
-        : root(std::filesystem::canonical(path)), generate(std::move(fn)) {
+    J::Array frames, inference_chunks;
+    double feature_wall_ms = 0;
+    Impl(std::filesystem::path path, Generate fn, GenerateStreaming stream)
+        : root(std::filesystem::canonical(path)), generate(std::move(fn)),
+          streaming(std::move(stream)) {
         reaper = std::thread([this] {
             std::unique_lock<std::mutex> wait(mutex);
             while (!shutdown) {
@@ -213,6 +230,8 @@ struct Controller::Impl {
     ~Impl() {
         shutdown = true;
         stop = true;
+        if (input)
+            input->cancel();
         changed.notify_all();
         if (reaper.joinable())
             reaper.join();
@@ -261,11 +280,21 @@ struct Controller::Impl {
         if (first_ms < 0) {
             first_ms = ms() - generation_start_ms;
             mark("first_engine_frame");
+            if (input) {
+                auto in = input->state();
+                first_output_samples = int64_t(in.accepted);
+                first_before_eos = !in.ended;
+            }
+        }
+        if (!inference_chunks.empty()) {
+            auto values = inference_chunks.back().as_object();
+            values["frames"] = number(count);
+            inference_chunks.back() = object(std::move(values));
         }
         generated += count;
         for (int i = 0; i < count; ++i) {
             size_t index = next_frame++;
-            if (index * 640 >= pcm.size())
+            if (index * 640 >= (input ? input->state().accepted : pcm.size()))
                 continue;
             auto started = Clock::now();
             changed.wait(lock, [this] { return stop || queue.size() < 25; });
@@ -288,18 +317,37 @@ struct Controller::Impl {
     size_t next_frame = 0;
     int next_chunk = 0;
     double generation_start_ms = 0;
+    void observe(const std::string &name, double elapsed) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (name == "soulx_flashhead.audio.wall_ms") {
+            mark("first_audio_features_ready");
+            span("audio_features", elapsed);
+            feature_wall_ms = elapsed;
+        } else if (name == "soulx_flashhead.chunk.wall_ms") {
+            span("inference_chunk", elapsed);
+            if (inference_chunks.size() < 128)
+                inference_chunks.push_back(object({{"index", number(inference_chunks.size())},
+                                                   {"wall_ms", number(elapsed)},
+                                                   {"audio_features_ms", number(feature_wall_ms)},
+                                                   {"completed_ms", number(ms())},
+                                                   {"frames", J{}}}));
+        }
+    }
     void run() {
         std::thread producer;
         try {
-            auto wav = engine::audio::read_wav_f32(config.wav);
-            require(wav.sample_rate == 16000 && wav.channels == 1 && !wav.samples.empty() &&
-                        wav.samples.size() <= 960000,
-                    "Expected mono 16k WAV up to 60 seconds");
-            pcm.clear();
-            pcm.reserve(wav.samples.size());
-            for (float value : wav.samples) {
-                require(std::isfinite(value), "Invalid audio samples");
-                pcm.push_back(int16_t(std::clamp(std::lround(value * 32768.f), -32768L, 32767L)));
+            if (!config.streaming) {
+                auto wav = engine::audio::read_wav_f32(config.wav);
+                require(wav.sample_rate == 16000 && wav.channels == 1 && !wav.samples.empty() &&
+                            wav.samples.size() <= 960000,
+                        "Expected mono 16k WAV up to 60 seconds");
+                pcm.clear();
+                pcm.reserve(wav.samples.size());
+                for (float value : wav.samples) {
+                    require(std::isfinite(value), "Invalid audio samples");
+                    pcm.push_back(
+                        int16_t(std::clamp(std::lround(value * 32768.f), -32768L, 32767L)));
+                }
             }
             if (stop)
                 throw Cancelled{};
@@ -331,8 +379,27 @@ struct Controller::Impl {
             producer = std::thread([this] {
                 const auto started = Clock::now();
                 try {
-                    generate(config.model, config.wav, config.portrait,
-                             [this](const Artifact &a) { emit(a); });
+                    if (input) {
+                        streaming(
+                            config.model, config.portrait,
+                            [this](int64_t n, std::vector<float> &samples) {
+                                bool more = input->read(n, samples);
+                                std::lock_guard<std::mutex> lock(mutex);
+                                if (!samples.empty())
+                                    mark("first_inference_audio_read");
+                                return more;
+                            },
+                            [this](const Artifact &a) { emit(a); },
+                            [this](const std::string &name, double elapsed) {
+                                observe(name, elapsed);
+                            });
+                    } else
+                        generate(
+                            config.model, config.wav, config.portrait,
+                            [this](const Artifact &a) { emit(a); },
+                            [this](const std::string &name, double elapsed) {
+                                observe(name, elapsed);
+                            });
                 } catch (...) {
                     std::lock_guard<std::mutex> lock(mutex);
                     producer_error = std::current_exception();
@@ -353,8 +420,9 @@ struct Controller::Impl {
             size_t audio_samples = 0;
             {
                 std::unique_lock<std::mutex> lock(mutex);
-                size_t target =
-                    std::min(size_t((config.buffer_ms + 39) / 40), (pcm.size() + 639) / 640);
+                size_t target = input ? size_t((config.buffer_ms + 39) / 40)
+                                      : std::min(size_t((config.buffer_ms + 39) / 40),
+                                                 (pcm.size() + 639) / 640);
                 changed.wait(lock, [&] {
                     return stop || producer_done || queue.size() >= std::max(size_t(1), target);
                 });
@@ -407,18 +475,27 @@ struct Controller::Impl {
                          std::chrono::duration<double, std::milli>(capture_end - captured).count());
                 }
                 double audio_wait = 0;
-                for (size_t offset = 0; offset < 640 && audio_samples < pcm.size(); offset += 320) {
+                for (size_t offset = 0;
+                     offset < 640 && audio_samples < (input ? input->state().read : pcm.size());
+                     offset += 320) {
                     if (!wait_until(deadline + std::chrono::microseconds(offset * 1000000 / 16000)))
                         throw Cancelled{};
-                    size_t n = std::min(size_t(320), pcm.size() - audio_samples);
-                    livekit::AudioFrame audio(std::vector<int16_t>(pcm.begin() + audio_samples,
-                                                                   pcm.begin() + audio_samples + n),
-                                              16000, 1, int(n));
+                    auto samples = input
+                                       ? input->audio(audio_samples, 320)
+                                       : std::vector<int16_t>(
+                                             pcm.begin() + audio_samples,
+                                             pcm.begin() + audio_samples +
+                                                 std::min(size_t(320), pcm.size() - audio_samples));
+                    size_t n = samples.size();
+                    require(n > 0, "Missing matching PCM audio");
+                    livekit::AudioFrame audio(std::move(samples), 16000, 1, int(n));
                     auto begin = Clock::now();
                     rtc->audio->captureFrame(audio, 5000);
                     audio_wait +=
                         std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
                     audio_samples += n;
+                    if (input)
+                        input->played(audio_samples);
                     {
                         std::lock_guard<std::mutex> lock(mutex);
                         mark("first_audio_published");
@@ -452,7 +529,9 @@ struct Controller::Impl {
                 }
                 deadline += std::chrono::milliseconds(40);
             }
-            require(audio_samples == pcm.size(), "Engine ended before complete audio");
+            require(input ? (input->state().ended && audio_samples == input->state().accepted)
+                          : audio_samples == pcm.size(),
+                    "Engine ended before complete audio");
             if (producer.joinable())
                 producer.join();
             auto drain = Clock::now() + std::chrono::seconds(2);
@@ -472,15 +551,19 @@ struct Controller::Impl {
             status = "cancelled";
         } catch (const std::exception &) {
             std::lock_guard<std::mutex> lock(mutex);
-            status = "failed";
-            error =
-                "Native publication or inference failed; check model, room connection and assets";
+            status = stop ? "cancelled" : "failed";
+            if (!stop)
+                error = "Native publication or inference failed; check model, room connection and "
+                        "assets";
         } catch (...) {
             std::lock_guard<std::mutex> lock(mutex);
-            status = "failed";
-            error = "Native publication failed";
+            status = stop ? "cancelled" : "failed";
+            if (!stop)
+                error = "Native publication failed";
         }
         stop = true;
+        if (input)
+            input->cancel();
         changed.notify_all();
         if (producer.joinable())
             producer.join();
@@ -508,13 +591,46 @@ struct Controller::Impl {
     }
     J snapshot(bool detailed) {
         std::lock_guard<std::mutex> lock(mutex);
-        J::Object profile{{"events_ms", object(events)},
-                          {"spans", object(spans)},
-                          {"flags", object({{"native_cpp_publisher", boolean(true)}})},
-                          {"raw_gpu_generation_fps", J{}},
-                          {"browser_av_sync_ms", J{}}};
-        if (detailed)
+        J::Object profile{
+            {"events_ms", object(events)},
+            {"spans", object(spans)},
+            {"flags", object({{"native_cpp_publisher", boolean(true)}})},
+            {"raw_gpu_generation_fps", J{}},
+            {"inference_chunk_wall_fps",
+             spans.count("inference_chunk")
+                 ? number(generated * 1000 /
+                          std::max(.000001,
+                                   spans.at("inference_chunk").require("total_ms").as_number()))
+                 : J{}},
+            {"browser_av_sync_ms", J{}}};
+        if (input) {
+            auto in = input->state();
+            profile["pcm"] =
+                object({{"accepted_samples", number(in.accepted)},
+                        {"inference_samples", number(in.read)},
+                        {"published_samples", number(in.played)},
+                        {"next_sequence", number(in.sequence)},
+                        {"retained_samples", number(in.retained)},
+                        {"peak_retained_samples", number(in.peak)},
+                        {"capacity_samples", number(PcmInput::capacity)},
+                        {"eos", boolean(in.ended)},
+                        {"context_samples", number(15360)},
+                        {"accepted_samples_at_first_frame",
+                         first_output_samples < 0 ? J{} : number(first_output_samples)},
+                        {"first_frame_before_eos",
+                         first_output_samples < 0 ? J{} : boolean(first_before_eos)},
+                        {"credits_samples", number(PcmInput::capacity - in.retained)},
+                        {"eos_flush_ms", in.ended && done && status == "completed" &&
+                                                 events.count("end_audio_received") &&
+                                                 events.count("playback_finished")
+                                             ? number(events.at("playback_finished").as_number() -
+                                                      events.at("end_audio_received").as_number())
+                                             : J{}}});
+        }
+        if (detailed) {
             profile["frames"] = J::make_array(frames);
+            profile["inference_chunks"] = J::make_array(inference_chunks);
+        }
         return object(
             {{"status", text(status)},
              {"generation", number(config.generation)},
@@ -556,7 +672,10 @@ struct Controller::Impl {
         std::lock_guard<std::mutex> control(commands);
         const auto op = engine::io::json::require_string(body, "op");
         if (op == "capabilities")
-            return "{\"protocol\":1,\"direct_livekit\":true}";
+            return engine::io::json::stringify(
+                object({{"protocol", number(2)},
+                        {"direct_livekit", boolean(true)},
+                        {"incremental_pcm", boolean(bool(streaming))}}));
         auto requested = engine::io::json::require_string(body, "session_id");
         require(requested.size() == 24 &&
                     std::all_of(requested.begin(), requested.end(),
@@ -570,6 +689,7 @@ struct Controller::Impl {
             return "{\"status\":\"closed\"}";
         if (op == "start") {
             auto next = parse(body, root);
+            require(!next.streaming || bool(streaming), "Incremental inference unavailable");
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 require(done, "Generation is still active");
@@ -584,10 +704,12 @@ struct Controller::Impl {
             }
             if (job.joinable())
                 job.join();
-            config = std::move(next);
-            sid = requested;
+
             {
                 std::lock_guard<std::mutex> lock(mutex);
+                config = std::move(next);
+                sid = requested;
+                input = config.streaming ? std::make_shared<PcmInput>() : nullptr;
                 done = false;
                 stop = false;
                 producer_done = false;
@@ -598,6 +720,8 @@ struct Controller::Impl {
                 next_chunk = 0;
                 generated = delivered = high = empty_count = 0;
                 first_ms = -1;
+                first_output_samples = -1;
+                first_before_eos = false;
                 stalls = producer_seconds = playback_seconds = audio_peak = empty_seconds = 0;
                 origin = Clock::now();
                 events.clear();
@@ -605,19 +729,42 @@ struct Controller::Impl {
                     fingerprints.clear();
                 spans.clear();
                 frames.clear();
+                inference_chunks.clear();
+                feature_wall_ms = 0;
                 status = "starting";
                 error.clear();
                 mark("generation_start_requested");
             }
             job = std::thread([this] { run(); });
+        } else if (op == "end_audio") {
+            std::lock_guard<std::mutex> lock(mutex);
+            require(sid == requested && !done && input &&
+                        engine::io::json::require_i32(body, "generation") == config.generation,
+                    "PCM generation unavailable");
+            input->finish(engine::io::json::require_i32(body, "sequence"),
+                          engine::io::json::require_i32(body, "sample_offset"));
+            mark("end_audio_received");
         } else if (op == "cancel" || op == "release") {
             require(sid == requested, "Session unavailable");
+            if (op == "cancel" && body.find("generation"))
+                require(engine::io::json::require_i32(body, "generation") == config.generation,
+                        "Stale generation cancellation");
+            auto cancelled_at = Clock::now();
             stop = true;
+            if (input)
+                input->cancel();
             changed.notify_all();
             if (job.joinable())
                 job.join();
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                span(
+                    "cancel_acknowledgement",
+                    std::chrono::duration<double, std::milli>(Clock::now() - cancelled_at).count());
+            }
             if (op == "release") {
                 rtc.reset();
+                std::lock_guard<std::mutex> lock(mutex);
                 sid.clear();
                 return "{\"status\":\"closed\"}";
             }
@@ -627,8 +774,22 @@ struct Controller::Impl {
             snapshot(engine::io::json::optional_bool(body, "detailed", false)));
     }
 };
-Controller::Controller(std::filesystem::path root, Generate generate)
-    : impl_(std::make_unique<Impl>(std::move(root), std::move(generate))) {}
+Controller::Controller(std::filesystem::path root, Generate generate, GenerateStreaming streaming)
+    : impl_(std::make_unique<Impl>(std::move(root), std::move(generate), std::move(streaming))) {}
+bool Controller::ingest(const std::string &sid, int generation, size_t sequence, size_t offset,
+                        std::string_view bytes) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    require(impl_->sid == sid && impl_->config.generation == generation && !impl_->done &&
+                !impl_->stop && impl_->input,
+            "PCM generation unavailable");
+    bool accepted = impl_->input->push(sequence, offset, bytes);
+    if (accepted) {
+        impl_->mark("first_pcm_received");
+        if (impl_->input->state().accepted >= 15360)
+            impl_->mark("first_context_ready");
+    }
+    return accepted;
+}
 Controller::~Controller() = default;
 std::string Controller::command(const J &request) { return impl_->command(request); }
 } // namespace minitts::server::avatar

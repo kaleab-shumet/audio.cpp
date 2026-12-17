@@ -25,8 +25,8 @@ int main(int argc, char **argv) {
         auto config = engine::io::json::parse_file(argv[2]);
         root = std::filesystem::path(config.require("wav").as_string()).parent_path();
         std::atomic<bool> fail{false}, bad_order{false}, delayed{false};
-        Controller controller(root, [&](const auto &, const auto &, const auto &,
-                                        const auto &emit) {
+        Controller controller(root, [&](const auto &, const auto &, const auto &, const auto &emit,
+                                        const ObserveTiming &observe) {
             if (delayed)
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
             if (fail)
@@ -37,6 +37,8 @@ int main(int argc, char **argv) {
                     {"format", "rgb24"}, {"width", "512"},
                     {"height", "512"},   {"frames", "24"},
                     {"fps", "25"},       {"chunk_index", std::to_string(bad_order ? 1 : chunk)}};
+                observe("soulx_flashhead.audio.wall_ms", .1);
+                observe("soulx_flashhead.chunk.wall_ms", 1.);
                 emit(Artifact{pixels, meta});
             }
         });
@@ -86,9 +88,120 @@ int main(int argc, char **argv) {
         controller.command(parse("{\"op\":\"release\",\"session_id\":\"" + sid + "\"}"));
         return 0;
     }
-    Controller controller(root, [](const auto &, const auto &, const auto &, const auto &) {
-        throw std::runtime_error("unexpected inference");
-    });
+    if (argc == 3 && std::string(argv[1]) == "--pcm-integration") {
+        auto config = engine::io::json::parse_file(argv[2]);
+        root = std::filesystem::path(config.require("portrait").as_string()).parent_path();
+        Controller controller(
+            root, {},
+            [](const auto &, const auto &, const ReadAudio &read, const Emit &emit,
+               const ObserveTiming &observe) {
+                int chunk = 0;
+                while (true) {
+                    std::vector<float> audio;
+                    bool more = read(15360, audio);
+                    if (!audio.empty()) {
+                        observe("soulx_flashhead.audio.wall_ms", .1);
+                        std::vector<std::byte> pixels(512 * 512 * 3 * 24, std::byte(100));
+                        std::unordered_map<std::string, std::string> meta{
+                            {"format", "rgb24"}, {"width", "512"},
+                            {"height", "512"},   {"frames", "24"},
+                            {"fps", "25"},       {"chunk_index", std::to_string(chunk++)}};
+                        observe("soulx_flashhead.chunk.wall_ms", 1.);
+                        emit(Artifact{pixels, meta});
+                    }
+                    if (!more)
+                        break;
+                }
+            });
+        auto fields = config.as_object();
+        auto sid = config.require("session_id").as_string();
+        fields.erase("wav");
+        fields["op"] = J::make_string("start");
+        fields["input_mode"] = J::make_string("pcm");
+        fields["sample_rate"] = J::make_number(16000);
+        fields["channels"] = J::make_number(1);
+        fields["sample_format"] = J::make_string("s16le");
+        J fingerprint;
+        for (int generation = 1; generation <= 5; ++generation) {
+            fields["generation"] = J::make_number(generation);
+            controller.command(J::make_object(fields));
+            bool rejected = false;
+            try {
+                controller.ingest(sid, generation - 1, 0, 0, "xx");
+            } catch (const std::exception &) {
+                rejected = true;
+            }
+            assert(rejected);
+            size_t sequence = 0, offset = 0, total = generation == 5 ? 1 : 48001;
+            if (generation != 2) {
+                while (offset < total) {
+                    size_t n = std::min(size_t(320), total - offset);
+                    if (!controller.ingest(sid, generation, sequence, offset,
+                                           std::string(n * 2, '\0'))) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        continue;
+                    }
+                    ++sequence;
+                    offset += n;
+                    if (offset == 15360) {
+                        bool published = false;
+                        for (int i = 0; i < 500; ++i) {
+                            auto state = parse(controller.command(
+                                parse("{\"op\":\"status\",\"session_id\":\"" + sid + "\"}")));
+                            if (state.require("delivered_frames").as_i64() > 0) {
+                                assert(!state.require("profile")
+                                            .require("pcm")
+                                            .require("eos")
+                                            .as_bool());
+                                published = true;
+                                break;
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        }
+                        assert(published); // Publication while only the first 960 ms exists.
+                        if (generation == 3)
+                            break;
+                    }
+                }
+            }
+            if (generation == 2 || generation == 3)
+                controller.command(parse("{\"op\":\"cancel\",\"session_id\":\"" + sid +
+                                         "\",\"generation\":" + std::to_string(generation) + "}"));
+            else {
+                fields["op"] = J::make_string("end_audio");
+                fields["sequence"] = J::make_number(sequence);
+                fields["sample_offset"] = J::make_number(offset);
+                controller.command(J::make_object(fields));
+                fields["op"] = J::make_string("start");
+            }
+            auto result = finish(controller, sid);
+            auto value = parse(result);
+            if (generation == 2 || generation == 3)
+                assert(value.require("status").as_string() == "cancelled");
+            else {
+                assert(value.require("status").as_string() == "completed");
+                assert(value.require("delivered_frames").as_i64() == (total + 639) / 640);
+                assert(
+                    value.require("profile").require("pcm").require("published_samples").as_i64() ==
+                    total);
+                assert(
+                    value.require("profile").require("pcm").require("retained_samples").as_i64() ==
+                    0);
+                if (generation == 1)
+                    fingerprint = value.require("transport");
+                else
+                    assert(engine::io::json::stringify(value.require("transport")) ==
+                           engine::io::json::stringify(fingerprint));
+            }
+            std::cout << result << "\n";
+        }
+        controller.command(parse("{\"op\":\"release\",\"session_id\":\"" + sid + "\"}"));
+        return 0;
+    }
+    Controller controller(root,
+                          [](const auto &, const auto &, const auto &, const auto &, const auto &) {
+                              throw std::runtime_error("unexpected inference");
+                          });
     assert(controller.command(parse("{\"op\":\"capabilities\"}")).find("direct_livekit") !=
            std::string::npos);
     assert(controller

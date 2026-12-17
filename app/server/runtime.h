@@ -107,7 +107,7 @@ private:
 
 #if defined(AUDIOCPP_HAS_LIVEKIT)
     void publish_livekit_task(LoadedModel& model, const engine::runtime::TaskRequest& task,
-                             const avatar::Emit& emit);
+                             const avatar::Emit& emit, const avatar::ReadAudio* read = nullptr);
 #endif
     // Acquire the model's run guard. `request_timeout_ms` is the caller-supplied
     // override, clamped by this model's configured ceiling. Throws ServerBusyError
