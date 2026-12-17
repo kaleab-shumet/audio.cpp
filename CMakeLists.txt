@@ -4071,6 +4071,15 @@ add_executable(audiocpp_server
 )
 
 target_link_libraries(audiocpp_server PRIVATE engine_runtime ggml)
+# Fork extension, OFF upstream/default: no LiveKit dependency in ordinary builds.
+option(AUDIOCPP_BUILD_LIVEKIT_PUBLISHER "Publish FlashHead RGB directly to LiveKit" OFF)
+if(AUDIOCPP_BUILD_LIVEKIT_PUBLISHER)
+    find_package(LiveKit CONFIG REQUIRED)
+    target_sources(audiocpp_server PRIVATE app/server/livekit/publisher.cpp)
+    target_link_libraries(audiocpp_server PRIVATE LiveKit::livekit)
+    target_compile_definitions(audiocpp_server PRIVATE AUDIOCPP_HAS_LIVEKIT=1)
+    set_property(TARGET audiocpp_server PROPERTY BUILD_RPATH "$ORIGIN")
+endif()
 audiocpp_use_utf8_codepage(audiocpp_server)
 if(AUDIOCPP_STATIC_ESPEAK)
     audiocpp_stage_espeak(audiocpp_server)

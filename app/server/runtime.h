@@ -1,6 +1,9 @@
 #pragma once
 
 #include "busy_guard.h"
+#if defined(AUDIOCPP_HAS_LIVEKIT)
+#include "livekit/publisher.h"
+#endif
 #include "config.h"
 #include "cors.h"
 #include "frontend.h"
@@ -30,6 +33,9 @@
 #include <vector>
 
 namespace minitts::server {
+#if defined(AUDIOCPP_HAS_LIVEKIT)
+namespace avatar { class Controller; }
+#endif
 
 class ServerState final : public IHttpHandler, public ServerFrontendContext {
 public:
@@ -52,6 +58,10 @@ public:
     LiveIngestLimits live_ingest_limits(const HttpRequest & request) const override;
 
 private:
+#if defined(AUDIOCPP_HAS_LIVEKIT)
+    std::unique_ptr<avatar::Controller> livekit_publisher_;
+    HttpResponse handle_livekit_control(const HttpRequest& request);
+#endif
     friend struct RequestDispatcher;
 
     struct LoadedModel {
@@ -95,6 +105,10 @@ private:
         void unload();
     };
 
+#if defined(AUDIOCPP_HAS_LIVEKIT)
+    void publish_livekit_task(LoadedModel& model, const engine::runtime::TaskRequest& task,
+                             const avatar::Emit& emit);
+#endif
     // Acquire the model's run guard. `request_timeout_ms` is the caller-supplied
     // override, clamped by this model's configured ceiling. Throws ServerBusyError
     // (-> HTTP 503) once the effective timeout has elapsed.
