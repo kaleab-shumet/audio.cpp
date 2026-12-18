@@ -180,7 +180,7 @@ ServerState::ServerState(
         std::filesystem::create_directories(root);
         livekit_publisher_ = std::make_unique<avatar::Controller>(root,
             [this](const std::string& id, const std::filesystem::path& wav,
-                   const std::filesystem::path& portrait, const avatar::Emit& emit) {
+                   const std::filesystem::path& portrait, const avatar::Emit& emit, const avatar::ObserveTiming& observe) {
                 // No serialized artifacts: forward the model's raw RGB bytes.
                 auto body = engine::io::json::parse("{\"model\":" + json_quote(id) + "}");
                 auto& model = require_model(body);
@@ -194,7 +194,24 @@ ServerState::ServerState(
                 const auto audio = engine::audio::read_wav_f32(wav);
                 task.audio_input = engine::runtime::AudioBuffer{audio.sample_rate, audio.channels, audio.samples};
                 task.options["reference_image_file"] = portrait.string();
+                engine::debug::ScopedTimingObserver observer(observe);
                 publish_livekit_task(model, task, emit);
+            },
+            [this](const std::string& id, const std::filesystem::path& portrait,
+                   const avatar::ReadAudio& read, const avatar::Emit& emit, const avatar::ObserveTiming& observe) {
+                auto body = engine::io::json::parse("{\"model\":" + json_quote(id) + "}");
+                auto& model = require_model(body);
+                const ScopedOmpNumThreads omp_threads(config_.threads);
+                {
+                    std::shared_lock<std::shared_mutex> metadata_lock(model.metadata_mutex);
+                    if (model.config.family != "soulx_flashhead")
+                        throw std::runtime_error("Incremental PCM requires FlashHead");
+                }
+                engine::runtime::TaskRequest task;
+                task.audio_input = engine::runtime::AudioBuffer{16000, 1, {}};
+                task.options["reference_image_file"] = portrait.string();
+                engine::debug::ScopedTimingObserver observer(observe);
+                publish_livekit_task(model, task, emit, &read);
             });
     }
 #endif
@@ -249,7 +266,7 @@ std::unique_ptr<ServerFrontendListener> ServerState::make_frontend_listener(std:
 HttpResponse ServerState::handle_request(const HttpRequest & request, bool use_frontends) {
 #if defined(AUDIOCPP_HAS_LIVEKIT)
     // Control credentials and room tokens must never enter request-body tracing.
-    if (request.path == "/v1/avatar/livekit/control")
+    if (request.path == "/v1/avatar/livekit/control" || request.path == "/v1/avatar/livekit/pcm")
         return handle_livekit_control(request);
 #endif
     const ScopedOmpNumThreads omp_threads(config_.threads);
@@ -880,11 +897,16 @@ struct ServerState::TimedTaskResult {
 
 #if defined(AUDIOCPP_HAS_LIVEKIT)
 void ServerState::publish_livekit_task(LoadedModel& model, const engine::runtime::TaskRequest& task,
-                                     const avatar::Emit& emit) {
-    run_streaming_model(model, task, [&](const engine::runtime::StreamEvent& event) {
+                                     const avatar::Emit& emit, const avatar::ReadAudio* read) {
+    auto sink = [&](const engine::runtime::StreamEvent& event) {
         for (const auto& artifact : event.output_artifacts)
             emit(avatar::Artifact{artifact.payload, artifact.meta});
-    }, 5000, true);
+    };
+    if (read) {
+        minitts::app::AudioChunkStream stream{{16000, 1}, *read};
+        run_streaming_model_from(model, task, stream, sink, 5000);
+    } else
+        run_streaming_model(model, task, sink, 5000, true);
 }
 HttpResponse ServerState::handle_livekit_control(const HttpRequest& request) {
     if (!livekit_publisher_) return error_response(404, "Direct LiveKit is disabled", "not_found");
@@ -895,7 +917,31 @@ HttpResponse ServerState::handle_livekit_control(const HttpRequest& request) {
         return error_response(401, "Invalid private control credential", "unauthorized");
     if (request.method != "POST" || request.body.size() > 32768)
         return error_response(400, "Invalid control request", "invalid_request_error");
-    try { return json_response(livekit_publisher_->command(engine::io::json::parse(request.body))); }
+    try {
+        if (request.path == "/v1/avatar/livekit/pcm") {
+            auto value = [&](const char* key) -> const std::string& {
+                auto it = request.headers.find(key);
+                if (it == request.headers.end()) throw std::runtime_error("Missing PCM header");
+                return it->second;
+            };
+            auto integer = [&](const char* key) {
+                const auto& text = value(key);
+                if (text.empty() || text.size() > 9 ||
+                    !std::all_of(text.begin(), text.end(), [](unsigned char c) { return c >= '0' && c <= '9'; }))
+                    throw std::runtime_error("Invalid PCM header");
+                return std::stoi(text);
+            };
+            if (value("content-type") != "application/octet-stream")
+                throw std::runtime_error("PCM requires binary content type");
+            bool accepted = livekit_publisher_->ingest(value("x-avatar-session"),
+                integer("x-avatar-generation"), integer("x-pcm-sequence"),
+                integer("x-pcm-offset"), request.body);
+            if (!accepted) return error_response(429, "PCM input buffer full; retry unaccepted packet", "backpressure");
+            auto body = engine::io::json::parse("{\"op\":\"status\",\"session_id\":" + json_quote(value("x-avatar-session")) + "}");
+            return json_response(livekit_publisher_->command(body));
+        }
+        return json_response(livekit_publisher_->command(engine::io::json::parse(request.body)));
+    }
     catch (const std::exception&) {
         return error_response(409, "Native session rejected command; verify idle session, valid private assets and configuration", "invalid_request_error");
     }

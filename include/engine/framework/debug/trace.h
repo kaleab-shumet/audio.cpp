@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -10,6 +11,18 @@
 struct ggml_context;
 
 namespace engine::debug {
+
+// Scoped, thread-local numeric timing observer. Does not enable global logging.
+class ScopedTimingObserver {
+public:
+    using Callback = std::function<void(const std::string &, double)>;
+    explicit ScopedTimingObserver(Callback callback);
+    ~ScopedTimingObserver();
+    ScopedTimingObserver(const ScopedTimingObserver &) = delete;
+    ScopedTimingObserver &operator=(const ScopedTimingObserver &) = delete;
+private:
+    Callback previous_;
+};
 
 struct LoggingConfig {
     bool enabled = false;

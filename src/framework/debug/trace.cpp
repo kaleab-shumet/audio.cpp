@@ -17,6 +17,11 @@
 #include <stdexcept>
 
 namespace engine::debug {
+namespace { thread_local ScopedTimingObserver::Callback timing_observer; }
+ScopedTimingObserver::ScopedTimingObserver(Callback callback)
+    : previous_(std::move(timing_observer)) { timing_observer = std::move(callback); }
+ScopedTimingObserver::~ScopedTimingObserver() { timing_observer = std::move(previous_); }
+
 
 namespace {
 
@@ -369,6 +374,7 @@ void timing_log_scalar(const std::string & name, std::string_view value) {
 }
 
 void timing_log_scalar(const std::string & name, double value) {
+    if (timing_observer) timing_observer(name, value);
     if (!timing_log_enabled()) {
         return;
     }
