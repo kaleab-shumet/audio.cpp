@@ -926,15 +926,19 @@ HttpResponse ServerState::handle_livekit_control(const HttpRequest& request) {
             };
             auto integer = [&](const char* key) {
                 const auto& text = value(key);
-                if (text.empty() || text.size() > 9 ||
+                if (text.empty() || text.size() > 16 ||
                     !std::all_of(text.begin(), text.end(), [](unsigned char c) { return c >= '0' && c <= '9'; }))
                     throw std::runtime_error("Invalid PCM header");
-                return std::stoi(text);
+                auto count = std::stoull(text);
+                if (count > 9007199254740991ULL) throw std::runtime_error("PCM counter overflow");
+                return size_t(count);
             };
             if (value("content-type") != "application/octet-stream")
                 throw std::runtime_error("PCM requires binary content type");
+            auto generation = integer("x-avatar-generation");
+            if (!generation || generation > 65535) throw std::runtime_error("Invalid PCM generation");
             bool accepted = livekit_publisher_->ingest(value("x-avatar-session"),
-                integer("x-avatar-generation"), integer("x-pcm-sequence"),
+                int(generation), integer("x-pcm-sequence"),
                 integer("x-pcm-offset"), request.body);
             if (!accepted) return error_response(429, "PCM input buffer full; retry unaccepted packet", "backpressure");
             auto body = engine::io::json::parse("{\"op\":\"status\",\"session_id\":" + json_quote(value("x-avatar-session")) + "}");

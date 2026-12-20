@@ -122,8 +122,9 @@ int main(int argc, char **argv) {
         fields["channels"] = J::make_number(1);
         fields["sample_format"] = J::make_string("s16le");
         J fingerprint;
-        for (int generation = 1; generation <= 5; ++generation) {
+        for (int generation = 1; generation <= 6; ++generation) {
             fields["generation"] = J::make_number(generation);
+            fields["continuous"] = J::make_bool(generation == 6);
             controller.command(J::make_object(fields));
             bool rejected = false;
             try {
@@ -164,7 +165,24 @@ int main(int argc, char **argv) {
                     }
                 }
             }
-            if (generation == 2 || generation == 3)
+            if (generation == 6) {
+                // No EOS between silence/speech segments. Observe actual native
+                // publication progress, then explicitly disconnect/cancel.
+                bool progressed = false;
+                for (int i = 0; i < 500; ++i) {
+                    auto state = parse(controller.command(parse("{\"op\":\"status\",\"session_id\":\"" + sid + "\"}")));
+                    auto in = state.require("profile").require("pcm");
+                    assert(in.require("continuous").as_bool());
+                    assert(!in.require("eos").as_bool());
+                    if (in.require("audio_playout_samples").as_i64() >= 15360) {
+                        progressed = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                assert(progressed);
+            }
+            if (generation == 2 || generation == 3 || generation == 6)
                 controller.command(parse("{\"op\":\"cancel\",\"session_id\":\"" + sid +
                                          "\",\"generation\":" + std::to_string(generation) + "}"));
             else {
@@ -176,7 +194,7 @@ int main(int argc, char **argv) {
             }
             auto result = finish(controller, sid);
             auto value = parse(result);
-            if (generation == 2 || generation == 3)
+            if (generation == 2 || generation == 3 || generation == 6)
                 assert(value.require("status").as_string() == "cancelled");
             else {
                 assert(value.require("status").as_string() == "completed");

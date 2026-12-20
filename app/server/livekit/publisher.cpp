@@ -43,7 +43,7 @@ struct Config {
     std::string sid, url, token, model;
     std::filesystem::path portrait, wav;
     int generation = 1, buffer_ms = 0, source = 0;
-    bool tags = false, early = true, streaming = false;
+    bool tags = false, early = true, streaming = false, continuous = false;
 };
 std::filesystem::path asset(const J &body, const char *key, const std::filesystem::path &root,
                             size_t limit) {
@@ -65,6 +65,8 @@ Config parse(const J &body, const std::filesystem::path &root) {
     auto mode = engine::io::json::optional_string(body, "input_mode", "wav");
     require(mode == "wav" || mode == "pcm", "Invalid input mode");
     c.streaming = mode == "pcm";
+    c.continuous = engine::io::json::optional_bool(body, "continuous", false);
+    require(!c.continuous || c.streaming, "Continuous mode requires PCM input");
     if (c.streaming) {
         require(engine::io::json::require_i32(body, "sample_rate") == 16000 &&
                     engine::io::json::require_i32(body, "channels") == 1 &&
@@ -197,7 +199,7 @@ struct Controller::Impl {
     Clock::time_point origin = Clock::now(), last = Clock::now();
     double first_ms = -1, stalls = 0, producer_seconds = 0, playback_seconds = 0, audio_peak = 0,
            empty_seconds = 0;
-    size_t generated = 0, delivered = 0, high = 0, empty_count = 0;
+    size_t generated = 0, delivered = 0, high = 0, empty_count = 0, audio_playout_samples = 0;
     int64_t first_output_samples = -1;
     bool first_before_eos = false;
     J::Object events, spans, fingerprints;
@@ -499,7 +501,11 @@ struct Controller::Impl {
                     {
                         std::lock_guard<std::mutex> lock(mutex);
                         mark("first_audio_published");
-                        audio_peak = std::max(audio_peak, rtc->audio->queuedDuration());
+                        double queued = rtc->audio->queuedDuration();
+                        audio_peak = std::max(audio_peak, queued);
+                        size_t pending = size_t(std::ceil(std::max(0., queued) * 16000));
+                        audio_playout_samples = std::max(audio_playout_samples,
+                            audio_samples - std::min(audio_samples, pending));
                     }
                 }
                 {
@@ -609,6 +615,8 @@ struct Controller::Impl {
                 object({{"accepted_samples", number(in.accepted)},
                         {"inference_samples", number(in.read)},
                         {"published_samples", number(in.played)},
+                        {"audio_playout_samples", number(audio_playout_samples)},
+                        {"continuous", boolean(config.continuous)},
                         {"next_sequence", number(in.sequence)},
                         {"retained_samples", number(in.retained)},
                         {"peak_retained_samples", number(in.peak)},
@@ -675,7 +683,8 @@ struct Controller::Impl {
             return engine::io::json::stringify(
                 object({{"protocol", number(2)},
                         {"direct_livekit", boolean(true)},
-                        {"incremental_pcm", boolean(bool(streaming))}}));
+                        {"incremental_pcm", boolean(bool(streaming))},
+                        {"continuous_pcm", boolean(bool(streaming))}}));
         auto requested = engine::io::json::require_string(body, "session_id");
         require(requested.size() == 24 &&
                     std::all_of(requested.begin(), requested.end(),
@@ -709,7 +718,7 @@ struct Controller::Impl {
                 std::lock_guard<std::mutex> lock(mutex);
                 config = std::move(next);
                 sid = requested;
-                input = config.streaming ? std::make_shared<PcmInput>() : nullptr;
+                input = config.streaming ? std::make_shared<PcmInput>(config.continuous) : nullptr;
                 done = false;
                 stop = false;
                 producer_done = false;
@@ -719,6 +728,7 @@ struct Controller::Impl {
                 next_frame = 0;
                 next_chunk = 0;
                 generated = delivered = high = empty_count = 0;
+                audio_playout_samples = 0;
                 first_ms = -1;
                 first_output_samples = -1;
                 first_before_eos = false;
@@ -741,8 +751,13 @@ struct Controller::Impl {
             require(sid == requested && !done && input &&
                         engine::io::json::require_i32(body, "generation") == config.generation,
                     "PCM generation unavailable");
-            input->finish(engine::io::json::require_i32(body, "sequence"),
-                          engine::io::json::require_i32(body, "sample_offset"));
+            auto counter = [&](const char *key) -> size_t {
+                double value = body.require(key).as_number();
+                require(std::isfinite(value) && value >= 0 && value <= 9007199254740991. &&
+                        std::floor(value) == value, "Invalid PCM counter");
+                return size_t(value);
+            };
+            input->finish(counter("sequence"), counter("sample_offset"));
             mark("end_audio_received");
         } else if (op == "cancel" || op == "release") {
             require(sid == requested, "Session unavailable");

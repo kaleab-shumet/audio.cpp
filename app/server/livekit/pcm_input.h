@@ -19,12 +19,14 @@ class PcmInput {
         size_t accepted, read, played, sequence, retained, peak;
         bool ended;
     };
+    explicit PcmInput(bool continuous = false) : continuous_(continuous) {}
     bool push(size_t sequence, size_t offset, std::string_view bytes) {
         std::lock_guard<std::mutex> lock(mutex_);
         check();
         if (ended_ || sequence != sequence_ || offset != accepted_ || bytes.empty() ||
             bytes.size() % 2 || bytes.size() > packet_limit * 2 ||
-            accepted_ + bytes.size() / 2 > total_limit)
+            accepted_ > counter_limit - bytes.size() / 2 || sequence_ >= counter_limit ||
+            (!continuous_ && accepted_ + bytes.size() / 2 > total_limit))
             throw std::runtime_error("Invalid PCM packet sequence, offset or length");
         if (samples_.size() + bytes.size() / 2 > capacity)
             return false;
@@ -111,6 +113,9 @@ class PcmInput {
     std::condition_variable changed_;
     std::deque<int16_t> samples_;
     size_t accepted_ = 0, read_ = 0, played_ = 0, base_ = 0, sequence_ = 0, peak_ = 0;
+    // Exact JSON counters, even for long-lived sessions. Retention stays at 4 s.
+    static constexpr size_t counter_limit = 9007199254740991ULL;
+    const bool continuous_;
     bool ended_ = false, cancelled_ = false;
     std::chrono::steady_clock::time_point activity_ = std::chrono::steady_clock::now();
 };

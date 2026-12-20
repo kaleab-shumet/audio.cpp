@@ -14,6 +14,24 @@ template <class F> void rejects(F fn) {
     assert(caught);
 }
 int main() {
+    // Opt-in continuous input crosses the finite guard without retaining history.
+    PcmInput continuous(true);
+    size_t cursor = 0;
+    std::vector<float> block;
+    for (size_t seq = 0; seq < 400; ++seq) {
+        assert(continuous.push(seq, cursor, std::string(6400, '\0')));
+        assert(continuous.read(3200, block));
+        auto audio = continuous.audio(cursor, 3200);
+        assert(audio.size() == 3200);
+        cursor += 3200;
+        continuous.played(cursor);
+        assert(continuous.state().retained == 0);
+    }
+    assert(cursor > PcmInput::total_limit);
+    assert(continuous.state().peak <= PcmInput::capacity);
+    continuous.finish(400, cursor);
+    assert(!continuous.read(3200, block) && block.empty());
+
     for (size_t step : {320, 640, 1600, 3200}) {
         PcmInput input;
         auto task = std::async(std::launch::async, [&] {
@@ -44,6 +62,7 @@ int main() {
             ++sequence;
             offset += n;
         }
+        rejects([&] { input.push(sequence, offset, "xx"); }); // finite guard, before EOS
         input.finish(sequence, offset);
         assert(task.get() == offset);
         assert(input.state().retained == 0 && input.state().peak <= PcmInput::capacity);
