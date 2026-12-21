@@ -939,7 +939,8 @@ HttpResponse ServerState::handle_livekit_control(const HttpRequest& request) {
             if (!generation || generation > 65535) throw std::runtime_error("Invalid PCM generation");
             bool accepted = livekit_publisher_->ingest(value("x-avatar-session"),
                 int(generation), integer("x-pcm-sequence"),
-                integer("x-pcm-offset"), request.body);
+                integer("x-pcm-offset"), request.body,
+                request.headers.count("x-pcm-response") ? integer("x-pcm-response") : 0);
             if (!accepted) return error_response(429, "PCM input buffer full; retry unaccepted packet", "backpressure");
             auto body = engine::io::json::parse("{\"op\":\"status\",\"session_id\":" + json_quote(value("x-avatar-session")) + "}");
             return json_response(livekit_publisher_->command(body));

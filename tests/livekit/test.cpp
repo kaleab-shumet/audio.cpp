@@ -88,18 +88,21 @@ int main(int argc, char **argv) {
         controller.command(parse("{\"op\":\"release\",\"session_id\":\"" + sid + "\"}"));
         return 0;
     }
-    if (argc == 3 && std::string(argv[1]) == "--pcm-integration") {
+    if (argc == 3 && (std::string(argv[1]) == "--pcm-integration" ||
+                      std::string(argv[1]) == "--native-idle-integration")) {
+        bool native_idle = std::string(argv[1]) == "--native-idle-integration";
         auto config = engine::io::json::parse_file(argv[2]);
         root = std::filesystem::path(config.require("portrait").as_string()).parent_path();
         Controller controller(
             root, {},
-            [](const auto &, const auto &, const ReadAudio &read, const Emit &emit,
+            [native_idle](const auto &, const auto &, const ReadAudio &read, const Emit &emit,
                const ObserveTiming &observe) {
                 int chunk = 0;
                 while (true) {
                     std::vector<float> audio;
                     bool more = read(15360, audio);
                     if (!audio.empty()) {
+                        if (native_idle) std::this_thread::sleep_for(std::chrono::milliseconds(600));
                         observe("soulx_flashhead.audio.wall_ms", .1);
                         std::vector<std::byte> pixels(512 * 512 * 3 * 24, std::byte(100));
                         std::unordered_map<std::string, std::string> meta{
@@ -121,6 +124,61 @@ int main(int argc, char **argv) {
         fields["sample_rate"] = J::make_number(16000);
         fields["channels"] = J::make_number(1);
         fields["sample_format"] = J::make_string("s16le");
+        if (native_idle) {
+            fields["generation"] = J::make_number(1);
+            fields["continuous"] = J::make_bool(true);
+            fields["native_idle"] = J::make_bool(true);
+            controller.command(J::make_object(fields));
+            auto status = [&] { return parse(controller.command(parse("{\"op\":\"status\",\"session_id\":\"" + sid + "\"}"))); };
+            auto wait_for = [&](const auto &predicate) {
+                for (int i=0;i<2000;++i) {
+                    auto value=status();
+                    assert(value.require("status").as_string() != "failed");
+                    if (predicate(value)) return value;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                throw std::runtime_error("Native idle publication timed out");
+            };
+            auto idle=wait_for([](const J &v) { return v.require("delivered_frames").as_i64()>=48; });
+            assert(idle.require("profile").require("pcm").require("speech_accepted_samples").as_i64()==0);
+            assert(idle.require("profile").require("pcm").require("silence_samples").as_i64()>0);
+            auto fingerprint=engine::io::json::stringify(idle.require("transport"));
+            std::cout << engine::io::json::stringify(idle) << "\n";
+            size_t sequence=0,offset=0;
+            for(int response=1;response<=4;++response) {
+                fields["op"]=J::make_string("begin_response");
+                fields["response"]=J::make_number(response);
+                controller.command(J::make_object(fields));
+                size_t total=response==2?48001:160;
+                size_t sent=0;
+                while(sent<total) {
+                    size_t n=std::min(size_t(3200),total-sent);
+                    if(!controller.ingest(sid,1,sequence,offset,std::string(n*2,'\x01'),response)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));continue;
+                    }
+                    sent+=n;offset+=n;++sequence;
+                }
+                fields["op"]=J::make_string(response==3?"cancel_response":"finish_response");
+                fields["sequence"]=J::make_number(sequence);fields["sample_offset"]=J::make_number(offset);
+                controller.command(J::make_object(fields));
+                auto value=wait_for([](const J &v) {
+                    const auto &pcm=v.require("profile").require("pcm");
+                    return pcm.require("response_drained").as_bool() &&
+                        !pcm.require("response_end_sample").is_null() &&
+                        pcm.require("audio_playout_samples").as_i64()>=pcm.require("response_end_sample").as_i64();
+                });
+                const auto &pcm=value.require("profile").require("pcm");
+                assert(pcm.require("response_received_samples").as_i64()==int64_t(total));
+                assert(pcm.require("response_consumed_samples").as_i64()==(response==3?0:int64_t(total)));
+                assert(pcm.require("response_dropped_samples").as_i64()==(response==3?int64_t(total):0));
+                assert(pcm.require("peak_retained_samples").as_i64()<=64000 && !pcm.require("eos").as_bool());
+                assert(engine::io::json::stringify(value.require("transport"))==fingerprint);
+                assert(value.require("generation").as_i64()==1);
+                std::cout << engine::io::json::stringify(value) << "\n";
+            }
+            controller.command(parse("{\"op\":\"release\",\"session_id\":\""+sid+"\"}"));
+            return 0;
+        }
         J fingerprint;
         for (int generation = 1; generation <= 6; ++generation) {
             fields["generation"] = J::make_number(generation);
