@@ -42,7 +42,7 @@ struct Frame {
 struct Config {
     std::string sid, url, token, model;
     std::filesystem::path portrait, wav;
-    int generation = 1, buffer_ms = 0, source = 0;
+    int generation = 1, buffer_ms = 0, source = 0, gather_ms = 100;
     bool tags = false, early = true, streaming = false, continuous = false, native_idle = false;
 };
 std::filesystem::path asset(const J &body, const char *key, const std::filesystem::path &root,
@@ -68,6 +68,8 @@ Config parse(const J &body, const std::filesystem::path &root) {
     c.continuous = engine::io::json::optional_bool(body, "continuous", false);
     require(!c.continuous || c.streaming, "Continuous mode requires PCM input");
     c.native_idle = engine::io::json::optional_bool(body, "native_idle", false);
+    c.gather_ms = engine::io::json::optional_i32(body, "speech_gather_ms", 100);
+    require(c.gather_ms >= 0 && c.gather_ms <= 200, "Invalid speech gather limit");
     require(!c.native_idle || c.continuous, "Native idle requires continuous PCM");
     if (c.streaming) {
         require(engine::io::json::require_i32(body, "sample_rate") == 16000 &&
@@ -343,6 +345,7 @@ struct Controller::Impl {
             feature_wall_ms = elapsed;
         } else if (name == "soulx_flashhead.chunk.wall_ms") {
             span("inference_chunk", elapsed);
+            if (input && config.native_idle) input->note_inference_ms(elapsed);
             if (inference_chunks.size() < 128)
                 inference_chunks.push_back(object({{"index", number(inference_chunks.size())},
                                                    {"wall_ms", number(elapsed)},
@@ -675,6 +678,18 @@ struct Controller::Impl {
                 values["response_cancelled"] = boolean(idle.cancelled);
                 values["response_drained"] = boolean(idle.drained);
                 values["speech_underflow_blocks"] = number(idle.underflow_blocks);
+                auto continuity = input->continuity_state();
+                values["speech_partial_blocks"] = number(continuity.partial_blocks);
+                values["speech_padding_samples"] = number(continuity.padding_samples);
+                values["response_padding_samples"] = number(continuity.response_padding_samples);
+                values["response_inserted_silence_samples"] = number(continuity.response_gap_samples);
+                values["speech_gather_count"] = number(continuity.gather_count);
+                values["speech_gather_total_ms"] = number(continuity.gather_total_ms);
+                values["speech_gather_max_ms"] = number(continuity.gather_max_ms);
+                values["speech_gather_limit_ms"] = number(continuity.gather_limit_ms);
+                values["speech_gather_active"] = boolean(continuity.gathering);
+                values["speech_inference_reserve_ms"] = number(continuity.reserve_ms);
+                values["response_ingress_gap_max_ms"] = number(continuity.ingress_gap_max_ms);
                 profile["pcm"] = object(std::move(values));
             }
         }
@@ -728,7 +743,8 @@ struct Controller::Impl {
                         {"direct_livekit", boolean(true)},
                         {"incremental_pcm", boolean(bool(streaming))},
                         {"continuous_pcm", boolean(bool(streaming))},
-                        {"native_idle_pcm", boolean(bool(streaming))}}));
+                        {"native_idle_pcm", boolean(bool(streaming))},
+                        {"native_speech_continuity", boolean(bool(streaming))}}));
         auto requested = engine::io::json::require_string(body, "session_id");
         require(requested.size() == 24 &&
                     std::all_of(requested.begin(), requested.end(),
@@ -762,7 +778,7 @@ struct Controller::Impl {
                 std::lock_guard<std::mutex> lock(mutex);
                 config = std::move(next);
                 sid = requested;
-                input = config.streaming ? std::make_shared<PcmInput>(config.continuous, config.native_idle) : nullptr;
+                input = config.streaming ? std::make_shared<PcmInput>(config.continuous, config.native_idle, config.gather_ms) : nullptr;
                 done = false;
                 stop = false;
                 producer_done = false;

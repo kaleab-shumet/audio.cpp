@@ -145,18 +145,27 @@ int main(int argc, char **argv) {
             auto fingerprint=engine::io::json::stringify(idle.require("transport"));
             std::cout << engine::io::json::stringify(idle) << "\n";
             size_t sequence=0,offset=0;
-            for(int response=1;response<=4;++response) {
+            for(int response=1;response<=5;++response) {
                 fields["op"]=J::make_string("begin_response");
                 fields["response"]=J::make_number(response);
                 controller.command(J::make_object(fields));
-                size_t total=response==2?48001:160;
+                size_t total=response==2?48001:response==5?30720:160;
+                size_t send_limit=response==5?total-1:total;
                 size_t sent=0;
-                while(sent<total) {
-                    size_t n=std::min(size_t(3200),total-sent);
+                while(sent<send_limit) {
+                    size_t n=std::min(size_t(3200),send_limit-sent);
                     if(!controller.ingest(sid,1,sequence,offset,std::string(n*2,'\x01'),response)) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(10));continue;
                     }
                     sent+=n;offset+=n;++sequence;
+                }
+                if(response==5) {
+                    // Leave one sample unavailable, without sealing speech. The
+                    // old policy held 959.94 ms of speech and inserted 960 ms idle.
+                    wait_for([&](const J &v) {
+                        return v.require("profile").require("pcm").require("response_consumed_samples").as_i64()==int64_t(total-1);
+                    });
+                    assert(controller.ingest(sid,1,sequence++,offset,"\x01\x01",response));++offset;
                 }
                 fields["op"]=J::make_string(response==3?"cancel_response":"finish_response");
                 fields["sequence"]=J::make_number(sequence);fields["sample_offset"]=J::make_number(offset);
@@ -174,6 +183,10 @@ int main(int argc, char **argv) {
                 assert(pcm.require("peak_retained_samples").as_i64()<=64000 && !pcm.require("eos").as_bool());
                 assert(engine::io::json::stringify(value.require("transport"))==fingerprint);
                 assert(value.require("generation").as_i64()==1);
+                if(response==5) {
+                    assert(pcm.require("response_padding_samples").as_i64()==1);
+                    assert(pcm.require("response_inserted_silence_samples").as_i64()==1);
+                }
                 std::cout << engine::io::json::stringify(value) << "\n";
             }
             controller.command(parse("{\"op\":\"release\",\"session_id\":\""+sid+"\"}"));
