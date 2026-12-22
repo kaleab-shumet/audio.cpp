@@ -42,8 +42,8 @@ struct Frame {
 struct Config {
     std::string sid, url, token, model;
     std::filesystem::path portrait, wav;
-    int generation = 1, buffer_ms = 0, source = 0;
-    bool tags = false, early = true, streaming = false;
+    int generation = 1, buffer_ms = 0, source = 0, gather_ms = 100;
+    bool tags = false, early = true, streaming = false, continuous = false, native_idle = false;
 };
 std::filesystem::path asset(const J &body, const char *key, const std::filesystem::path &root,
                             size_t limit) {
@@ -65,6 +65,12 @@ Config parse(const J &body, const std::filesystem::path &root) {
     auto mode = engine::io::json::optional_string(body, "input_mode", "wav");
     require(mode == "wav" || mode == "pcm", "Invalid input mode");
     c.streaming = mode == "pcm";
+    c.continuous = engine::io::json::optional_bool(body, "continuous", false);
+    require(!c.continuous || c.streaming, "Continuous mode requires PCM input");
+    c.native_idle = engine::io::json::optional_bool(body, "native_idle", false);
+    c.gather_ms = engine::io::json::optional_i32(body, "speech_gather_ms", 100);
+    require(c.gather_ms >= 0 && c.gather_ms <= 200, "Invalid speech gather limit");
+    require(!c.native_idle || c.continuous, "Native idle requires continuous PCM");
     if (c.streaming) {
         require(engine::io::json::require_i32(body, "sample_rate") == 16000 &&
                     engine::io::json::require_i32(body, "channels") == 1 &&
@@ -197,7 +203,7 @@ struct Controller::Impl {
     Clock::time_point origin = Clock::now(), last = Clock::now();
     double first_ms = -1, stalls = 0, producer_seconds = 0, playback_seconds = 0, audio_peak = 0,
            empty_seconds = 0;
-    size_t generated = 0, delivered = 0, high = 0, empty_count = 0;
+    size_t generated = 0, delivered = 0, high = 0, empty_count = 0, audio_playout_samples = 0;
     int64_t first_output_samples = -1;
     bool first_before_eos = false;
     J::Object events, spans, fingerprints;
@@ -213,14 +219,28 @@ struct Controller::Impl {
                 if (shutdown)
                     break;
                 bool expired =
-                    done && !sid.empty() && Clock::now() - last > std::chrono::seconds(90);
+                    (done || config.native_idle) && !sid.empty() && Clock::now() - last > std::chrono::seconds(90);
                 wait.unlock();
                 if (expired) {
                     std::lock_guard<std::mutex> lock(commands);
-                    std::lock_guard<std::mutex> state(mutex);
-                    if (done && Clock::now() - last > std::chrono::seconds(90)) {
+                    bool release = false;
+                    {
+                        std::lock_guard<std::mutex> state(mutex);
+                        release = !sid.empty() && (done || config.native_idle) &&
+                                  Clock::now() - last > std::chrono::seconds(90);
+                        if (release) {
+                            stop = true;
+                            if (input) input->cancel();
+                            changed.notify_all();
+                        }
+                    }
+                    // Never join while holding the publication/state mutex.
+                    if (release) {
+                        if (job.joinable()) job.join();
                         rtc.reset();
+                        std::lock_guard<std::mutex> state(mutex);
                         sid.clear();
+                        status = "expired";
                     }
                 }
                 wait.lock();
@@ -325,6 +345,7 @@ struct Controller::Impl {
             feature_wall_ms = elapsed;
         } else if (name == "soulx_flashhead.chunk.wall_ms") {
             span("inference_chunk", elapsed);
+            if (input && config.native_idle) input->note_inference_ms(elapsed);
             if (inference_chunks.size() < 128)
                 inference_chunks.push_back(object({{"index", number(inference_chunks.size())},
                                                    {"wall_ms", number(elapsed)},
@@ -385,8 +406,13 @@ struct Controller::Impl {
                             [this](int64_t n, std::vector<float> &samples) {
                                 bool more = input->read(n, samples);
                                 std::lock_guard<std::mutex> lock(mutex);
-                                if (!samples.empty())
+                                if (!samples.empty()) {
                                     mark("first_inference_audio_read");
+                                    if (config.native_idle) {
+                                        mark("first_pcm_received");
+                                        mark("first_context_ready");
+                                    }
+                                }
                                 return more;
                             },
                             [this](const Artifact &a) { emit(a); },
@@ -499,7 +525,11 @@ struct Controller::Impl {
                     {
                         std::lock_guard<std::mutex> lock(mutex);
                         mark("first_audio_published");
-                        audio_peak = std::max(audio_peak, rtc->audio->queuedDuration());
+                        double queued = rtc->audio->queuedDuration();
+                        audio_peak = std::max(audio_peak, queued);
+                        size_t pending = size_t(std::ceil(std::max(0., queued) * 16000));
+                        audio_playout_samples = std::max(audio_playout_samples,
+                            audio_samples - std::min(audio_samples, pending));
                     }
                 }
                 {
@@ -609,6 +639,8 @@ struct Controller::Impl {
                 object({{"accepted_samples", number(in.accepted)},
                         {"inference_samples", number(in.read)},
                         {"published_samples", number(in.played)},
+                        {"audio_playout_samples", number(audio_playout_samples)},
+                        {"continuous", boolean(config.continuous)},
                         {"next_sequence", number(in.sequence)},
                         {"retained_samples", number(in.retained)},
                         {"peak_retained_samples", number(in.peak)},
@@ -626,6 +658,40 @@ struct Controller::Impl {
                                              ? number(events.at("playback_finished").as_number() -
                                                       events.at("end_audio_received").as_number())
                                              : J{}}});
+            if (config.native_idle) {
+                auto idle = input->idle_state();
+                auto values = profile.at("pcm").as_object();
+                values["native_idle"] = boolean(true);
+                values["speech_accepted_samples"] = number(idle.speech_accepted);
+                values["silence_samples"] = number(idle.silence);
+                values["speech_queue_samples"] = number(idle.queued_speech);
+                values["speech_credits_samples"] = number(std::min(PcmInput::speech_capacity-idle.queued_speech,
+                                                          PcmInput::capacity-in.retained));
+                values["input_ahead_limit_samples"] = number(PcmInput::idle_ahead);
+                values["response"] = number(idle.response);
+                values["response_received_samples"] = number(idle.received);
+                values["response_consumed_samples"] = number(idle.consumed);
+                values["response_dropped_samples"] = number(idle.dropped);
+                values["response_start_sample"] = idle.started ? number(idle.first) : J{};
+                values["response_end_sample"] = idle.drained ? number(idle.end) : J{};
+                values["response_sealed"] = boolean(idle.sealed);
+                values["response_cancelled"] = boolean(idle.cancelled);
+                values["response_drained"] = boolean(idle.drained);
+                values["speech_underflow_blocks"] = number(idle.underflow_blocks);
+                auto continuity = input->continuity_state();
+                values["speech_partial_blocks"] = number(continuity.partial_blocks);
+                values["speech_padding_samples"] = number(continuity.padding_samples);
+                values["response_padding_samples"] = number(continuity.response_padding_samples);
+                values["response_inserted_silence_samples"] = number(continuity.response_gap_samples);
+                values["speech_gather_count"] = number(continuity.gather_count);
+                values["speech_gather_total_ms"] = number(continuity.gather_total_ms);
+                values["speech_gather_max_ms"] = number(continuity.gather_max_ms);
+                values["speech_gather_limit_ms"] = number(continuity.gather_limit_ms);
+                values["speech_gather_active"] = boolean(continuity.gathering);
+                values["speech_inference_reserve_ms"] = number(continuity.reserve_ms);
+                values["response_ingress_gap_max_ms"] = number(continuity.ingress_gap_max_ms);
+                profile["pcm"] = object(std::move(values));
+            }
         }
         if (detailed) {
             profile["frames"] = J::make_array(frames);
@@ -675,7 +741,10 @@ struct Controller::Impl {
             return engine::io::json::stringify(
                 object({{"protocol", number(2)},
                         {"direct_livekit", boolean(true)},
-                        {"incremental_pcm", boolean(bool(streaming))}}));
+                        {"incremental_pcm", boolean(bool(streaming))},
+                        {"continuous_pcm", boolean(bool(streaming))},
+                        {"native_idle_pcm", boolean(bool(streaming))},
+                        {"native_speech_continuity", boolean(bool(streaming))}}));
         auto requested = engine::io::json::require_string(body, "session_id");
         require(requested.size() == 24 &&
                     std::all_of(requested.begin(), requested.end(),
@@ -709,7 +778,7 @@ struct Controller::Impl {
                 std::lock_guard<std::mutex> lock(mutex);
                 config = std::move(next);
                 sid = requested;
-                input = config.streaming ? std::make_shared<PcmInput>() : nullptr;
+                input = config.streaming ? std::make_shared<PcmInput>(config.continuous, config.native_idle, config.gather_ms) : nullptr;
                 done = false;
                 stop = false;
                 producer_done = false;
@@ -719,6 +788,7 @@ struct Controller::Impl {
                 next_frame = 0;
                 next_chunk = 0;
                 generated = delivered = high = empty_count = 0;
+                audio_playout_samples = 0;
                 first_ms = -1;
                 first_output_samples = -1;
                 first_before_eos = false;
@@ -736,13 +806,33 @@ struct Controller::Impl {
                 mark("generation_start_requested");
             }
             job = std::thread([this] { run(); });
+        } else if (op == "begin_response" || op == "finish_response" || op == "cancel_response") {
+            std::lock_guard<std::mutex> lock(mutex);
+            require(sid == requested && !done && input && config.native_idle &&
+                    engine::io::json::require_i32(body, "generation") == config.generation,
+                    "Native idle generation unavailable");
+            auto counter = [&](const char *key) -> size_t {
+                double value = body.require(key).as_number();
+                require(std::isfinite(value) && value >= 0 && value <= 9007199254740991. &&
+                        std::floor(value) == value, "Invalid speech counter");
+                return size_t(value);
+            };
+            auto response = counter("response");
+            if (op == "begin_response") input->begin_response(response, audio_playout_samples);
+            else if (op == "finish_response") input->finish_response(response, counter("sequence"), counter("sample_offset"));
+            else input->cancel_response(response);
         } else if (op == "end_audio") {
             std::lock_guard<std::mutex> lock(mutex);
             require(sid == requested && !done && input &&
                         engine::io::json::require_i32(body, "generation") == config.generation,
                     "PCM generation unavailable");
-            input->finish(engine::io::json::require_i32(body, "sequence"),
-                          engine::io::json::require_i32(body, "sample_offset"));
+            auto counter = [&](const char *key) -> size_t {
+                double value = body.require(key).as_number();
+                require(std::isfinite(value) && value >= 0 && value <= 9007199254740991. &&
+                        std::floor(value) == value, "Invalid PCM counter");
+                return size_t(value);
+            };
+            input->finish(counter("sequence"), counter("sample_offset"));
             mark("end_audio_received");
         } else if (op == "cancel" || op == "release") {
             require(sid == requested, "Session unavailable");
@@ -777,15 +867,15 @@ struct Controller::Impl {
 Controller::Controller(std::filesystem::path root, Generate generate, GenerateStreaming streaming)
     : impl_(std::make_unique<Impl>(std::move(root), std::move(generate), std::move(streaming))) {}
 bool Controller::ingest(const std::string &sid, int generation, size_t sequence, size_t offset,
-                        std::string_view bytes) {
+                        std::string_view bytes, size_t response) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     require(impl_->sid == sid && impl_->config.generation == generation && !impl_->done &&
                 !impl_->stop && impl_->input,
             "PCM generation unavailable");
-    bool accepted = impl_->input->push(sequence, offset, bytes);
+    bool accepted = impl_->input->push(sequence, offset, bytes, response);
     if (accepted) {
-        impl_->mark("first_pcm_received");
-        if (impl_->input->state().accepted >= 15360)
+        impl_->mark(impl_->config.native_idle ? "first_speech_pcm_received" : "first_pcm_received");
+        if (!impl_->config.native_idle && impl_->input->state().accepted >= 15360)
             impl_->mark("first_context_ready");
     }
     return accepted;

@@ -36,7 +36,7 @@ class Controller {
     std::string command(const engine::io::json::Value &request);
     // Returns false only when the complete packet was rejected for backpressure.
     bool ingest(const std::string &sid, int generation, size_t sequence, size_t offset,
-                std::string_view bytes);
+                std::string_view bytes, size_t response = 0);
 
   private:
     struct Impl;
